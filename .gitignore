@@ -1,0 +1,21 @@
+# Node / TS
+node_modules/
+dist/
+*.log
+audit.jsonl
+
+# Foundry
+contracts/out/
+contracts/cache/
+contracts/broadcast/
+contracts/lib/
+
+# Env / secrets — NEVER commit real keys
+.env
+*.key
+*.pem
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
