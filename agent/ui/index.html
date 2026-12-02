@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Trade Guardian — Chat Control (HSK testnet)</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; background: #0f1220; color: #e8eaf2; }
+  header { padding: 14px 20px; background: #171a2e; border-bottom: 1px solid #2a2e4a; display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; }
+  header h1 { font-size: 18px; margin: 0; }
+  header .sub { color: #9aa3c7; font-size: 13px; }
+  .badge { padding: 2px 8px; border-radius: 999px; font-size: 12px; background: #243b2a; color: #7ddba0; }
+  .badge.paused { background: #4a2430; color: #ff9db1; }
+  main { display: grid; grid-template-columns: 340px 1fr; gap: 16px; padding: 16px 20px; max-width: 1100px; margin: 0 auto; }
+  @media (max-width: 800px) { main { grid-template-columns: 1fr; } }
+  .card { background: #171a2e; border: 1px solid #2a2e4a; border-radius: 12px; padding: 14px; margin-bottom: 16px; }
+  .card h2 { font-size: 14px; margin: 0 0 10px; color: #b9c0e0; text-transform: uppercase; letter-spacing: .04em; }
+  .row { display: flex; justify-content: space-between; padding: 4px 0; font-size: 14px; border-bottom: 1px dashed #262a45; }
+  .row:last-child { border-bottom: 0; }
+  .row .k { color: #9aa3c7; }
+  .row .v { font-variant-numeric: tabular-nums; }
+  .pos { border-left: 3px solid #4f8cff; padding: 8px 10px; margin: 8px 0; background: #1d2138; border-radius: 6px; font-size: 13px; }
+  .pos .pnl-pos { color: #7ddba0; } .pos .pnl-neg { color: #ff9db1; }
+  #chat { display: flex; flex-direction: column; height: 560px; }
+  #log { flex: 1; overflow-y: auto; background: #10132a; border: 1px solid #2a2e4a; border-radius: 8px; padding: 12px; font-size: 14px; }
+  .msg { margin: 0 0 10px; line-height: 1.45; }
+  .msg .who { font-weight: 700; }
+  .msg.user .who { color: #8ecbff; }
+  .msg.bot .who { color: #7ddba0; }
+  .msg.sys .who { color: #ffb86b; }
+  #cmdrow { display: flex; gap: 8px; margin-top: 10px; }
+  #cmd { flex: 1; padding: 10px 12px; border-radius: 8px; border: 1px solid #2a2e4a; background: #10132a; color: #e8eaf2; font-size: 14px; }
+  button { padding: 10px 16px; border-radius: 8px; border: 0; background: #4f8cff; color: #fff; font-weight: 600; cursor: pointer; }
+  button:hover { background: #3f7af0; }
+  .hint { font-size: 12px; color: #9aa3c7; margin-top: 8px; line-height: 1.6; }
+  code { background: #262a45; padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+  #audit { font-family: ui-monospace, monospace; font-size: 11px; white-space: pre-wrap; word-break: break-all; max-height: 180px; overflow-y: auto; color: #b9c0e0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🛡️ Trade Guardian</h1>
+  <span class="sub">HSK Chain testnet (133) · HSKSwap · vault-enforced risk</span>
+  <span id="modeBadge" class="badge">loading…</span>
+</header>
+<main>
+  <section>
+    <div class="card">
+      <h2>Live prices</h2>
+      <div id="prices"><div class="row"><span class="k">—</span><span class="v">waiting for first cycle…</span></div></div>
+    </div>
+    <div class="card">
+      <h2>Positions</h2>
+      <div id="positions"><div class="row"><span class="k">—</span><span class="v">no open positions</span></div></div>
+    </div>
+    <div class="card">
+      <h2>Vault</h2>
+      <div id="vault"><div class="row"><span class="k">—</span><span class="v">not deployed yet</span></div></div>
+    </div>
+    <div class="card">
+      <h2>Controls</h2>
+      <div id="controls"></div>
+    </div>
+    <div class="card">
+      <h2>Audit trail (tail)</h2>
+      <div id="audit">—</div>
+    </div>
+  </section>
+  <section class="card" id="chat">
+    <h2>Chat with Trade Guardian</h2>
+    <div id="log"></div>
+    <div id="cmdrow">
+      <input id="cmd" placeholder="Type a command — try: status, pause, size 5, risk 2, help" autocomplete="off" />
+      <button id="send">Send</button>
+    </div>
+    <div class="hint">
+      Commands: <code>status</code> · <code>pause</code> / <code>unpause</code> (on-chain kill switch) ·
+      <code>halt</code> / <code>resume</code> (local loop) · <code>size &lt;tUSDT&gt;</code> ·
+      <code>poll &lt;ms&gt;</code> · <code>risk &lt;0|1|2&gt;</code> · <code>assets &lt;WHSK|WBTC|BOTH&gt;</code> · <code>help</code>
+    </div>
+  </section>
+</main>
+<script>
+const logEl = document.getElementById('log');
+const cmdEl = document.getElementById('cmd');
+let lastState = null;
+
+function addMsg(who, cls, text) {
+  const div = document.createElement('div');
+  div.className = 'msg ' + cls;
+  div.innerHTML = '<span class="who">' + who + ':</span> ' + text;
+  logEl.appendChild(div);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+async function postControl(action, value) {
+  const r = await fetch('/api/control', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ action, value }) });
+  const d = await r.json();
+  return d;
+}
+
+async function runCommand(raw) {
+  const text = raw.trim();
+  if (!text) return;
+  addMsg('You', 'user', esc(text));
+  const [cmd, ...rest] = text.split(/\s+/);
+  const arg = rest.join(' ');
+  const c = cmd.toLowerCase();
+  try {
+    if (c === 'help') {
+      addMsg('Guardian', 'bot', 'Commands: status · pause / unpause (on-chain kill switch) · halt / resume (local loop) · size &lt;tUSDT&gt; · poll &lt;ms&gt; · risk &lt;0 conservative|1 normal|2 aggressive&gt; · assets &lt;WHSK|WBTC|BOTH&gt;.');
+    } else if (c === 'status') {
+      await refresh(true);
+    } else if (c === 'pause' || c === 'unpause' || c === 'halt' || c === 'resume') {
+      const d = await postControl(c);
+      addMsg('Guardian', d.ok ? 'bot' : 'sys', esc(d.message));
+    } else if (c === 'size') {
+      const d = await postControl('setSize', arg);
+      addMsg('Guardian', d.ok ? 'bot' : 'sys', esc(d.message));
+    } else if (c === 'poll') {
+      const d = await postControl('setPollInterval', arg);
+      addMsg('Guardian', d.ok ? 'bot' : 'sys', esc(d.message));
+    } else if (c === 'risk') {
+      const d = await postControl('setRisk', arg);
+      addMsg('Guardian', d.ok ? 'bot' : 'sys', esc(d.message));
+    } else if (c === 'assets') {
+      const d = await postControl('setAssets', arg);
+      addMsg('Guardian', d.ok ? 'bot' : 'sys', esc(d.message));
+    } else {
+      addMsg('Guardian', 'sys', 'Unknown command. Type <b>help</b> for the list.');
+    }
+  } catch (e) {
+    addMsg('Guardian', 'sys', 'Error: ' + esc(e.message));
+  }
+  refresh();
+}
+
+function renderState(s) {
+  const badge = document.getElementById('modeBadge');
+  const paused = s.vault && s.vault.paused;
+  badge.textContent = s.mode + (paused ? ' · VAULT PAUSED' : '') + (s.runtime.halted ? ' · HALTED' : '');
+  badge.classList.toggle('paused', !!(paused || s.runtime.halted));
+
+  const prices = document.getElementById('prices');
+  const entries = Object.entries(s.prices || {});
+  prices.innerHTML = entries.length
+    ? entries.map(([a, p]) => `<div class="row"><span class="k">${esc(a)}</span><span class="v">$${Number(p).toLocaleString(undefined, {maximumFractionDigits: 6})}</span></div>`).join('')
+    : '<div class="row"><span class="k">—</span><span class="v">waiting for first cycle…</span></div>';
+
+  const posEl = document.getElementById('positions');
+  if (!s.positions || s.positions.length === 0) {
+    posEl.innerHTML = '<div class="row"><span class="k">—</span><span class="v">no open positions</span></div>';
+  } else {
+    posEl.innerHTML = s.positions.map(p => {
+      const cur = s.prices[p.asset];
+      const pnl = cur ? ((cur - p.entryPrice) / p.entryPrice * 100) : null;
+      const cls = pnl === null ? '' : pnl >= 0 ? 'pnl-pos' : 'pnl-neg';
+      return `<div class="pos"><b>${esc(p.asset)}</b> · entry $${p.entryPrice} · size ${p.size / 1e6} tUSDT · remaining ${(p.remaining * 100).toFixed(0)}% · stop $${Number(p.stopPrice).toFixed(4)}${pnl !== null ? ` · <span class="${cls}">PnL ${pnl.toFixed(2)}%</span>` : ''}</div>`;
+    }).join('');
+  }
+
+  const vEl = document.getElementById('vault');
+  if (!s.vault) {
+    vEl.innerHTML = '<div class="row"><span class="k">—</span><span class="v">not deployed yet</span></div>';
+  } else {
+    const v = s.vault;
+    vEl.innerHTML = `
+      <div class="row"><span class="k">address</span><span class="v"><a style="color:#8ecbff" target="_blank" href="https://testnet-explorer.hskchain.net/address/${v.address}">${v.address.slice(0,10)}…${v.address.slice(-6)}</a></span></div>
+      <div class="row"><span class="k">paused</span><span class="v">${v.paused ? 'YES — kill switch on' : 'no'}</span></div>
+      <div class="row"><span class="k">tUSDT balance</span><span class="v">${(Number(v.tUsdtBalance) / 1e6).toFixed(2)}</span></div>
+      <div class="row"><span class="k">exposure</span><span class="v">${(Number(v.currentExposure) / 1e6).toFixed(2)} / ${(Number(v.maxExposure) / 1e6).toFixed(2)}</span></div>
+      <div class="row"><span class="k">daily loss left</span><span class="v">${(Number(v.dailyLossRemaining) / 1e6).toFixed(2)} / ${(Number(v.dailyLossCap) / 1e6).toFixed(2)}</span></div>
+      <div class="row"><span class="k">per-trade cap</span><span class="v">${(Number(v.perTradeCap) / 1e6).toFixed(2)}</span></div>`;
+  }
+
+  const cEl = document.getElementById('controls');
+  cEl.innerHTML = `
+    <div class="row"><span class="k">max trade size</span><span class="v">${(s.runtime.maxTradeSize / 1e6).toFixed(2)} tUSDT</span></div>
+    <div class="row"><span class="k">poll interval</span><span class="v">${s.runtime.pollIntervalMs} ms</span></div>
+    <div class="row"><span class="k">risk appetite</span><span class="v">${['conservative', 'normal', 'aggressive'][s.runtime.riskAppetite]}</span></div>
+    <div class="row"><span class="k">assets</span><span class="v">${s.runtime.assets.join(', ')}</span></div>
+    <div class="row"><span class="k">cycles</span><span class="v">${s.cycles} · trades ${s.tradesExecuted}</span></div>`;
+}
+
+async function refresh(verbose) {
+  try {
+    const r = await fetch('/api/state');
+    const s = await r.json();
+    lastState = s;
+    renderState(s);
+    if (verbose) {
+      const pos = (s.positions || []).length;
+      addMsg('Guardian', 'bot', `Mode ${esc(s.mode)} · cycles ${s.cycles} · ${pos} open position(s) · vault ${s.vault ? (s.vault.paused ? 'PAUSED' : 'live') : 'not deployed'} · tUSDT ${(s.vault ? Number(s.vault.tUsdtBalance) / 1e6 : 0).toFixed(2)}.`);
+    }
+    const a = await fetch('/api/audit');
+    const ad = await a.json();
+    document.getElementById('audit').textContent = (ad.lines || []).slice(-12).join('\n') || '—';
+  } catch (e) {
+    document.getElementById('modeBadge').textContent = 'agent unreachable';
+  }
+}
+
+document.getElementById('send').addEventListener('click', () => { runCommand(cmdEl.value); cmdEl.value = ''; cmdEl.focus(); });
+cmdEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') { runCommand(cmdEl.value); cmdEl.value = ''; } });
+
+addMsg('Guardian', 'bot', 'Hi — I watch WHSK/USDT and WBTC/USDT on HSKSwap testnet and only trade when the on-chain vault allows it. Type <b>status</b> to see where we stand, or <b>help</b> for commands.');
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>
