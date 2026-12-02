@@ -6,6 +6,7 @@ import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {IHSKSwapRouter} from "./IHSKSwapRouter.sol";
 
 /// @title TradeGuardianVault
 /// @notice On-chain risk vault for the Trade Guardian autonomous trading agent.
@@ -39,8 +40,11 @@ contract TradeGuardianVault is Ownable, Pausable, ReentrancyGuard {
     /// @notice Current open exposure (quote-token units).
     uint256 public currentExposure;
 
-    /// @notice Address of the HSKSwap router (set once known on testnet; zero until then).
+    /// @notice Address of the HSKSwap router (verified testnet: SwapRouter02).
     address public router;
+
+    /// @notice Pool fee tier used for swaps (3000 = 0.30% on both testnet pools).
+    uint24 public swapFee = 3000;
 
     event AgentSet(address indexed oldAgent, address indexed newAgent);
     event RouterSet(address indexed oldRouter, address indexed newRouter);
@@ -61,6 +65,14 @@ contract TradeGuardianVault is Ownable, Pausable, ReentrancyGuard {
         int256 pnl,
         uint256 newExposure
     );
+    event TradeExecuted(
+        address indexed agent,
+        address indexed tokenIn,
+        address indexed tokenOut,
+        uint256 amountIn,
+        uint256 amountOut
+    );
+    event SwapFeeSet(uint24 oldFee, uint24 newFee);
     event Withdrawn(address indexed to, address indexed token, uint256 amount);
 
     error OnlyAgent();
@@ -118,6 +130,12 @@ contract TradeGuardianVault is Ownable, Pausable, ReentrancyGuard {
         emit LimitsUpdated(_perTradeCap, _dailyLossCap, _maxExposure);
     }
 
+    function setSwapFee(uint24 _fee) external onlyOwner {
+        uint24 old = swapFee;
+        swapFee = _fee;
+        emit SwapFeeSet(old, _fee);
+    }
+
     /// @notice Kill switch: halts all trade authorisation in one transaction.
     function pause() external onlyOwner {
         _pause();
@@ -162,8 +180,8 @@ contract TradeGuardianVault is Ownable, Pausable, ReentrancyGuard {
     }
 
     /// @notice Authorise a trade. Reverts when ANY limit is breached or the
-    ///         vault is paused. The agent calls this before routing the swap;
-    ///         the actual swap happens through `router` (or the fallback AMM).
+    ///         vault is paused. Kept as a standalone pre-check; `executeSwap`
+    ///         runs the same checks and swaps in one transaction.
     /// @return ok Always true when it does not revert (explicit for off-chain checks).
     function authorizeTrade(
         address tokenIn,
@@ -171,6 +189,43 @@ contract TradeGuardianVault is Ownable, Pausable, ReentrancyGuard {
         uint256 amountIn,
         uint256 minOut
     ) external onlyAgent whenNotPaused nonReentrant returns (bool ok) {
+        _authorizeTrade(tokenIn, amountIn);
+        emit TradeAuthorized(msg.sender, tokenIn, tokenOut, amountIn, minOut);
+        return true;
+    }
+
+    /// @notice Authorise AND execute a swap through the HSKSwap router in one
+    ///         transaction. Funds never leave the vault except into the router;
+    ///         the vault receives `tokenOut` directly. This is the only path
+    ///         the agent uses to trade: limits are enforced on-chain before
+    ///         any token moves. Exposure is raised BEFORE the external call
+    ///         (checks-effects-interactions) and the call is nonReentrant.
+    /// @return amountOut Tokens received by the vault.
+    function executeSwap(
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        uint256 minOut
+    ) external onlyAgent whenNotPaused nonReentrant returns (uint256 amountOut) {
+        _authorizeTrade(tokenIn, amountIn);
+        IERC20(tokenIn).forceApprove(router, amountIn);
+        IHSKSwapRouter.ExactInputSingleParams memory params = IHSKSwapRouter.ExactInputSingleParams({
+            tokenIn: tokenIn,
+            tokenOut: tokenOut,
+            fee: swapFee,
+            recipient: address(this),
+            amountIn: amountIn,
+            amountOutMinimum: minOut,
+            sqrtPriceLimitX96: 0
+        });
+        amountOut = IHSKSwapRouter(router).exactInputSingle(params);
+        emit TradeExecuted(msg.sender, tokenIn, tokenOut, amountIn, amountOut);
+    }
+
+    /// @notice Shared risk gate: per-trade cap, daily loss cap, exposure cap,
+    ///         vault balance. Reverts on the first breached limit. Exposure is
+    ///         booked here, before any external call by the caller.
+    function _authorizeTrade(address tokenIn, uint256 amountIn) internal {
         if (router == address(0)) revert RouterNotSet();
         if (amountIn == 0) revert ZeroAmount();
         if (amountIn > perTradeCap) revert TradeCapExceeded(amountIn, perTradeCap);
@@ -188,20 +243,21 @@ contract TradeGuardianVault is Ownable, Pausable, ReentrancyGuard {
         if (amountIn > bal) revert InsufficientBalance(amountIn, bal);
 
         currentExposure = newExposure;
-        emit TradeAuthorized(msg.sender, tokenIn, tokenOut, amountIn, minOut);
-        return true;
     }
 
     /// @notice Record a settled trade. `pnl` is signed: negative = realised loss.
     ///         A loss accrues to the daily loss tracker; a win reduces exposure.
     ///         Only the agent reports settlements, and only after authorisation.
+    /// @dev Deliberately NOT `whenNotPaused`: the kill switch must stop NEW
+    ///      trades, never trap an open position — settlement must still be
+    ///      recordable after a pause so the loss book stays accurate.
     function recordTrade(
         address tokenIn,
         address tokenOut,
         uint256 amountIn,
         uint256 amountOut,
         int256 pnl
-    ) external onlyAgent whenNotPaused nonReentrant {
+    ) external onlyAgent nonReentrant {
         rolloverDay();
         if (pnl < 0) {
             dailyLossTracked += uint256(-pnl);
