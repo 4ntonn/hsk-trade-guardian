@@ -31,17 +31,27 @@ function momentum(prices: number[]): number {
   const mean = sma(prices.slice(0, -1));
   if (mean === 0) return 0;
   const chg = (prices[prices.length - 1] - mean) / mean;
-  return Math.max(-1, Math.min(1, chg * 10)); // 10% move -> full signal
+  return Math.max(-1, Math.min(1, chg * 15)); // ~6.7% move -> full signal
 }
 
-/** Mean-reversion: distance from the long window mean, inverted. */
+/**
+ * Mean-reversion: only fires when price is FAR from the window mean.
+ *
+ * Day 2 fix: the Day 1 version had no dead zone, so on any steady trend
+ * the mean-reversion term almost exactly cancelled momentum
+ * (score ≈ 0.28 × momentum, capped below the 0.35 BUY threshold) and the
+ * agent could never fire a trade. Now deviations within ±5% of the mean
+ * score 0 (normal trend), and only an extreme excursion vetoes the trend.
+ */
 function meanReversion(prices: number[]): number {
   if (prices.length < 5) return 0;
   const mean = sma(prices);
   const last = prices[prices.length - 1];
   if (mean === 0) return 0;
   const dev = (last - mean) / mean;
-  return Math.max(-1, Math.min(1, -dev * 8)); // 12.5% above mean -> full sell signal
+  const excess = Math.abs(dev) - 0.05;
+  if (excess <= 0) return 0;
+  return Math.max(-1, Math.min(1, -Math.sign(dev) * excess * 8));
 }
 
 export function scoreSignal(input: SignalInput): Signal {
